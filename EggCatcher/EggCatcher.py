@@ -1,4 +1,6 @@
 import cv2
+from cv2.cuda import DEVICE_INFO_COMPUTE_MODE_EXCLUSIVE
+from cv2.gapi.wip import draw
 import numpy as np
 import subprocess
 import time
@@ -19,19 +21,21 @@ BG_PATH = 'templates/background.PNG'
 IS_GIFT_PATH = 'templates/is_gift.PNG'
 PLAYER_PATH = 'templates/player.PNG'
 DEFEAT_PATH = 'templates/defeat.PNG'
+CLAIM_PATH = 'templates/claim.PNG'
 
 # Parametri di Gioco
 PLAYER_Y_SCREEN = 470   # Altezza visiva del player nello schermo ridimensionato
 SAFE_MARGIN = 70        # Distanza di sicurezza laterale
-FALL_SPEED = 7       # px/frame (stimato)
-PAN_SPEED = 5       # px/frame (stimato)
-MOVE_THRESHOLD = 5    # Pixel minimi per inviare un nuovo comando move
+FALL_SPEED = 8.5       # px/frame (stimato)
+PAN_SPEED = 6       # px/frame (stimato)
+MOVE_THRESHOLD = 0    # Pixel minimi per inviare un nuovo comando move
 
 # --- INIZIALIZZAZIONE OGGETTI ---
 vision_is_gift = Vision(IS_GIFT_PATH)
 vision_bg = Vision(BG_PATH)
 vision_player = Vision(PLAYER_PATH)
 vision_defeat = Vision(DEFEAT_PATH)
+vision_claim = Vision(CLAIM_PATH)
 
 u = u2.connect(DEVICE_ID)
 frame_manager = FrameManager(ORIGINAL_SCREEN_SIZE, TARGET_SCREEN_SIZE)
@@ -43,7 +47,7 @@ vision_is_gift.set_roi(288, 335, 64, 66)
 vision_bg.set_roi(59, 11, 40, 42)
 vision_player.set_roi(1, 462, 359, 28)
 vision_defeat.set_roi(180, 415, 102, 38)
-
+vision_claim.set_roi(203, 441, 104, 43)
 
 def get_center(obj_rect):
     """Calcola il centro (cx, cy) da [x, y, w, h]"""
@@ -62,71 +66,187 @@ def draw_rectangles(frame, rects, color=(0, 255, 0), thickness=2):
                 x, y, w, h = r
             cv2.rectangle(frame, (x, y), (x + w, y + h), color, thickness)
 
-def is_path_safe(start_x, end_x, dangers, pan_speed=PAN_SPEED, fall_speed=FALL_SPEED):
+
+def get_travel_time(start_x, target_x, speed):
+    """Calcola i frame necessari per spostarsi."""
+    distance = abs(target_x - start_x)
+    return distance / speed
+
+# --- LOGICA FISICA AVANZATA E DECISIONALE (TIME WINDOWS) ---
+
+def get_danger_time_window(d_rect, player_y, player_h, fall_speed):
     """
-    Controlla collisioni future basandosi sul triangolo spazio-temporale.
+    Calcola l'intervallo di tempo [t_start, t_end] in cui un oggetto
+    è pericoloso per il player (intersezione verticale).
     """
-    path_min = min(start_x, end_x)
-    path_max = max(start_x, end_x)
+    _, dy, _, dh = d_rect
     
-    PAN_WIDTH = 50
-    PLAYER_HEIGHT = 30 
+    # Hitbox verticale del player centrata su player_y
+    # (Assumiamo player_y come centro o base della padella)
+    player_top = player_y - (player_h // 2)
+    player_bottom = player_y + (player_h // 2)
+    
+    danger_bottom = dy + dh
+    danger_top = dy
+
+    # 1. Quando inizia la collisione? (Fondo oggetto tocca Cima player)
+    dist_entry = player_top - danger_bottom
+    t_start = dist_entry / fall_speed
+    
+    # 2. Quando finisce la collisione? (Cima oggetto supera Fondo player)
+    dist_exit = player_bottom - danger_top
+    t_end = dist_exit / fall_speed
+    
+    return t_start, t_end
+
+def check_overlap(start1, end1, start2, end2):
+    """Restituisce True se due intervalli temporali si sovrappongono."""
+    return max(start1, start2) < min(end1, end2)
+
+def is_path_safe_future(start_x, target_x, arrival_time, wait_until_time, dangers, player_y, pan_speed, fall_speed):
+    """
+    Verifica se il tragitto E la sosta sono sicuri considerando l'altezza degli oggetti.
+    """
+    PLAYER_WIDTH = 60   # Larghezza sicura padella
+    PLAYER_HEIGHT = 40  # Altezza sicura padella
+    SAFETY_PADDING = 3  # Frame extra per compensare lag/errori stima
+    
+    path_min = min(start_x, target_x)
+    path_max = max(start_x, target_x)
 
     for d in dangers:
-        # Estrai coordinate dal nuovo formato [x, y, w, h]
-        d_x, d_y = get_center(d)
+        d_x, d_y, d_w, d_h = d
+        d_center_x = d_x + d_w // 2
         
-        # 1. FILTRO SPAZIALE: È sulla traiettoria?
-        if not (path_min - PAN_WIDTH < d_x < path_max + PAN_WIDTH):
-            continue 
-
-        # 2. CALCOLO TEMPORALE
-        dist_to_danger_x = abs(d_x - start_x)
-        time_pan = dist_to_danger_x / pan_speed
+        # Calcola la finestra temporale in cui questo pericolo ci uccide
+        t_start_danger, t_end_danger = get_danger_time_window(d, player_y, PLAYER_HEIGHT, fall_speed)
         
-        dist_fall = (PLAYER_Y_SCREEN - PLAYER_HEIGHT) - d_y
-        
-        if dist_fall < 0: continue # Già passato
+        # Se t_end_danger < 0, il pericolo è già completamente passato sotto di noi
+        if t_end_danger < 0: 
+            continue
+            
+        # Espandiamo la finestra di pericolo con il safety padding
+        danger_win_start = t_start_danger - SAFETY_PADDING
+        danger_win_end = t_end_danger + SAFETY_PADDING
 
-        time_danger = dist_fall / fall_speed
-        
-        # 3. VALUTAZIONE COLLISIONE
-        # Se il pericolo cade tra 'adesso' e 'appena dopo il mio passaggio' -> BLOCCO
-        if time_danger < (time_pan + 6): # Buffer aumentato a 6 frame
-            return d_x # X del pericolo bloccante
+        # --- FASE 1: COLLISIONE IN MOVIMENTO (Sweep Test) ---
+        # Se il pericolo è orizzontalmente sul nostro cammino
+        if path_min - (PLAYER_WIDTH/2) < d_center_x < path_max + (PLAYER_WIDTH/2):
+            # Quando passeremo sotto questo pericolo?
+            dist_from_start = abs(d_center_x - start_x)
+            time_passing_center = dist_from_start / pan_speed
+            
+            # Stimiamo quanto tempo impieghiamo ad attraversarlo completamente
+            # (tempo per coprire larghezza player + larghezza oggetto)
+            pass_duration = (PLAYER_WIDTH + d_w) / pan_speed
+            
+            t_enter_zone = time_passing_center - (pass_duration / 2)
+            t_exit_zone = time_passing_center + (pass_duration / 2)
+            
+            # C'è sovrapposizione tra il nostro passaggio e la caduta dell'oggetto?
+            if check_overlap(t_enter_zone, t_exit_zone, danger_win_start, danger_win_end):
+                return False
 
-    return None
+        # --- FASE 2: COLLISIONE SUL TARGET (Camping) ---
+        # Se il pericolo cade vicino a dove vogliamo fermarci
+        if abs(d_center_x - target_x) < (PLAYER_WIDTH/2 + d_w/2 + 10):
+            # Saremo fermi lì da arrival_time fino a wait_until_time
+            # Controlliamo se in quel lasso di tempo ci cade qualcosa in testa
+            if check_overlap(arrival_time, wait_until_time, danger_win_start, danger_win_end):
+                return False
 
-def get_desired_target(player_x, eggs):
-    """Trova l'uovo migliore (più in basso)"""
-    if not eggs:
-        return player_x
-    
-    # Ordina uova per Y (l'elemento [1] di [x,y,w,h] è la y del top-left)
-    # Vogliamo quello più in basso (Y maggiore)
-    best_egg = max(eggs, key=lambda e: e[1])
-    return get_center(best_egg)[0] # Ritorna la X centrale
+    return True
 
 def decide(player_x, eggs, dangers):
-    """Logica decisionale principale"""
-    # 1. Target ideale (Uovo)
-    target_x = get_desired_target(player_x, eggs)
-
-    # 2. Controllo Sicurezza (Evita Bombe)
-    block_danger_x = is_path_safe(player_x, target_x, dangers)
-
-    if block_danger_x is not None:
-        # Se c'è un blocco, fermati prima del blocco
-        print(f"[DECISION] Path blocked by danger at {block_danger_x}")
-        if block_danger_x > player_x:
-            target_x = block_danger_x - SAFE_MARGIN
-        else:
-            target_x = block_danger_x + SAFE_MARGIN
-            
-    # Assicurati che target_x sia entro i limiti dello schermo
-    target_x = max(20, min(target_x, TARGET_SCREEN_SIZE[0] - 20))
+    """
+    Logica decisionale robusta basata su finestre temporali.
+    """
+    # --- PARAMETRI FISICI (Da calibrare se necessario) ---
+    PAN_SPEED = 6.0      # Pixel per frame
+    FALL_SPEED = 7.0     # Pixel per frame
+    PLAYER_H_HITBOX = 20 # Altezza considerata per i calcoli
     
-    return target_x
+    candidates = []
+    
+    # 1. IDENTIFICAZIONE CANDIDATI (Uova prendibili)
+    for egg in eggs:
+        e_x, e_y, e_w, e_h = egg
+        e_center_x = e_x + e_w // 2
+        
+        # Finestra temporale di cattura (quando l'uovo attraversa la padella)
+        t_catch_start, t_catch_end = get_danger_time_window(egg, PLAYER_Y_SCREEN, PLAYER_H_HITBOX, FALL_SPEED)
+        
+        # Tempo necessario per arrivare all'uovo
+        travel_time = get_travel_time(player_x, e_center_x, PAN_SPEED)
+        
+        # POSSIAMO PRENDERLO? 
+        # Dobbiamo arrivare PRIMA che l'uovo esca dalla nostra hitbox (t_catch_end)
+        # Sottraiamo 2 frame per sicurezza.
+        if travel_time < (t_catch_end - 2):
+            
+            # Se arriviamo prima che inizi a toccarci, dobbiamo aspettare
+            wait_time = max(0, t_catch_start - travel_time)
+            
+            # Il tempo totale in cui staremo impegnati su questo target
+            # Dobbiamo restare almeno finché l'uovo non è entrato bene nella padella
+            total_commitment_time = travel_time + wait_time + 4 # +4 frame per assicurarci la presa
+            
+            candidates.append({
+                'x': e_center_x,
+                'score': t_catch_start,     # Priorità a chi cade prima
+                'travel_time': travel_time,
+                'wait_until': total_commitment_time
+            })
+
+    # 2. ORDINAMENTO: Prima le uova più urgenti (score/t_catch_start minore)
+    candidates.sort(key=lambda c: c['score'])
+
+    best_target_x = None
+
+    # 3. SELEZIONE MIGLIOR TARGET SICURO
+    for cand in candidates:
+        if is_path_safe_future(player_x, cand['x'], cand['travel_time'], cand['wait_until'], 
+                               dangers, PLAYER_Y_SCREEN, PAN_SPEED, FALL_SPEED):
+            best_target_x = cand['x']
+            break # Trovato! Andiamo al primo sicuro disponibile.
+
+    # 4. LOGICA DI EMERGENZA (PANIC MODE)
+    # Se non ci sono uova o tutte portano alla morte
+    if best_target_x is None:
+        # Simuliamo di stare fermi per 40 frame. È sicuro?
+        standing_is_safe = is_path_safe_future(player_x, player_x, 0, 40, 
+                                               dangers, PLAYER_Y_SCREEN, PAN_SPEED, FALL_SPEED)
+        
+        if standing_is_safe:
+            best_target_x = player_x
+        else:
+            # STARE FERMI È MORTALE -> CERCA RIFUGIO
+            # Scansioniamo lo schermo ogni 40px per trovare un punto libero
+            # Dove possiamo scappare e restare vivi per almeno 30 frame
+            found_safe_spot = False
+            points_to_check = list(range(40, TARGET_SCREEN_SIZE[0], 40))
+            
+            # Ordina i punti in base alla vicinanza al player (meglio scappare vicino che lontano)
+            points_to_check.sort(key=lambda x: abs(x - player_x))
+            
+            for safe_x in points_to_check:
+                travel = get_travel_time(player_x, safe_x, PAN_SPEED)
+                # Controlla se possiamo andare lì e stare fermi un po'
+                if is_path_safe_future(player_x, safe_x, travel, travel + 30, 
+                                       dangers, PLAYER_Y_SCREEN, PAN_SPEED, FALL_SPEED):
+                    best_target_x = safe_x
+                    found_safe_spot = True
+                    print(f"[PANIC] Escaping to safe spot: {safe_x}")
+                    break
+            
+            if not found_safe_spot:
+                # Se tutto è perduto, stai fermo e spera (o muoviti a caso)
+                best_target_x = player_x 
+
+    # 5. CLAMP AI BORDI (Non uscire dallo schermo)
+    best_target_x = max(35, min(best_target_x, TARGET_SCREEN_SIZE[0] - 35))
+    
+    return best_target_x
 
 def main():
     frame_count = 0
@@ -135,6 +255,7 @@ def main():
     is_touch_active = False
     prev_target_x = None
     
+
     print("[SYSTEM] Bot started. Waiting for game...")
 
     while True:
@@ -175,6 +296,7 @@ def main():
                     real_px = frame_manager.map_x_to_original(player_x)
                     u.touch.down(real_px, 1200) # 1200 è un Y fisso sicuro nell'area touch
                     is_touch_active = True
+                    target_x = player_x
                     prev_target_x = player_x
 
                 # C. Rileva Uova e Bombe
@@ -184,8 +306,11 @@ def main():
                 draw_rectangles(frame, eggs, (0, 255, 255))   # Giallo per uova
                 draw_rectangles(frame, dangers, (0, 0, 255))  # Rosso per pericoli
 
-                # D. Prendi Decisione
-                target_x = decide(player_x, eggs, dangers)
+                # D. Prendi Decisione, cambio target_x solo se il giocatore è vicino al precedente e quindi ha finito il movimento
+                thorical_target_x = decide(player_x, eggs, dangers)
+                
+                if thorical_target_x is not None and target_x -20 < player_x < target_x + 20:
+                    target_x = thorical_target_x
                 
                 # Visualizza intenzione
                 cv2.line(frame, (player_x, PLAYER_Y_SCREEN), (int(target_x), PLAYER_Y_SCREEN), (255, 0, 255), 2)
@@ -224,17 +349,34 @@ def main():
   
             else:
                 # Controllo Gift/Home solo se non sto giocando né ho perso
-                is_gift_points = vision_is_gift.find_object(frame, threshold=0.9)
+                is_gift_points = vision_is_gift.find_object(frame, threshold=0.5)
+                is_gift_avaible_points = vision_is_gift.find_object(frame, threshold=0.5)
                 if is_gift_points:
+                    draw_rectangles(frame, is_gift_points, (0,0,255))
                     print("[STATE] In Home / Gift screen")
+                    if is_gift_avaible_points:
+                        point = (310,360)
+                        point = frame_manager.map_point_to_original(point)
+                        x,y = point
+                        time.sleep(0.5)
+                        u.click(x,y)
 
+                        claim_points = vision_claim.find_object(frame, threshold=0.3)
+                        while claim_points is None:
+                            time.sleep(0.2)
+                            frame = stream.read()
+                            
+                            claim_points = vision_claim.find_object(frame, threshold=0.3)
+                        
+                        point = (250,460)
+                        frame_manager.map_point_to_original(point)
+                        x,y = point
+                        time.sleep(0.5)
+                        u.touch.down(x,y)
+                        time.sleep(0.3)
+                        u.touch.up(x,y)
             
-
-      
-        
-        
-
-
+        cv2.circle(frame, (250,460), 2, (255,0,0), 2)
         # Salva il frame come file PNG o JPG
         #cv2.imwrite(f"debug_shapes\debug{frame_count}.png", frame)
         # --- 5. VISUALIZZAZIONE ---
